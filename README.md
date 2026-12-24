@@ -4,11 +4,12 @@
 
 ## 功能
 
-- **31 个省市**实时油价：92# / 95# / 98# / 0# 柴油（部分城市含 -10# / -20# / -35#）
+- **32 个省市**实时油价（31 个省级行政区 + 深圳）：92# / 95# / 98# / 0# 柴油（部分城市含 -10# / -20# / -35#）
+- **调价倒计时与智能刷新**：优先解析数据源页面的权威调价日，并按发改委“每 10 个法定工作日（含周末调休补班日、搁浅不顺延）”规则结合年度节假日表进行精准推算与兜底
 - **油价计算器**：金额 ⇄ 升数双向换算，支持按油品计价
-- **城市对比**：自选城市并排比较，跟随首页城市自动同步
+- **城市对比**：自选城市并排比较（手动维护，与首页城市解耦）
 - **价格趋势**：纯 SVG 手绘曲线，记录每天价格
-- **桌面小组件**：显示 92/95/98/0# 四种油价，跟随 App 选择的城市
+- **桌面小组件**：显示 92/95/98/0# 四种油价与下次调价倒计时，跟随 App 选择的城市并支持跨天自动更新倒计时
 - **深/浅双主题**：切换按钮在右上角，系统状态栏同步变色
 
 ## 技术栈
@@ -25,12 +26,14 @@
 
 ```
 src/                    前端
-  main.js               全部逻辑（状态、渲染、事件）
+  main.js               界面状态、渲染、事件与原生桥接
+  adjust.js             发改委 10 工作日调价周期与跨年节假日算法
   style.css             全部样式（双主题变量）
+tests/                  前端自动化单元测试（node --test）
 src-tauri/
-  src/lib.rs            Rust 后端（抓取、解析、缓存）
+  src/lib.rs            Rust 后端（抓取、解析、缓存与单元测试）
   capabilities/         Tauri 权限
-  gen/android/          Android 工程（含 Kotlin 定制代码）
+  gen/android/          Android 工程（含 Kotlin 小组件与状态栏桥接）
 ios-widget/             iOS WidgetKit 小组件源码
 .github/workflows/      CI：打 tag 自动构建发布
 ```
@@ -47,6 +50,10 @@ ios-widget/             iOS WidgetKit 小组件源码
 
 ```bash
 npm install
+
+# 运行前端与 Rust 单元测试
+npm test
+cargo test --lib --manifest-path src-tauri/Cargo.toml
 
 # 前端预览（浏览器，使用 mock 数据）
 npm run build && cd dist && python -m http.server 8201

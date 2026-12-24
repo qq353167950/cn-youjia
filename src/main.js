@@ -1,13 +1,28 @@
 import "./style.css";
+import {
+  SEED_ANCHOR,
+  ymd,
+  parseYmd,
+  mergeHolidayYear,
+  serializeHolidayTable,
+  restoreHolidayTable,
+  requiredHolidayYears,
+  lastCycleWithin,
+  parseValidServerAdjust,
+  resolveAdjustInfo,
+  formatWidgetAdjustText,
+} from "./adjust.js";
 
 /* ===================================================================
  * 存储层：全部走 localStorage，零网络、同步读取，启动即出数据不卡。
  * =================================================================== */
 const STORE = {
-  favs: "yj.favs",
   current: "yj.current",
   history: "yj.history",
   cache: "yj.cache",
+  holidays: "yj.holidays",
+  serverAdjust: "yj.serverAdjust",
+  fingerprints: "yj.priceFingerprints",
 
   read(key, fallback) {
     try {
@@ -74,11 +89,14 @@ async function mockInvoke(cmd, args) {
           ? Math.round(base[i] * 100) / 100
           : Math.round((base[3] + 0.5) * 100) / 100,
     }));
+    const mockAdjust = new Date();
+    mockAdjust.setDate(mockAdjust.getDate() + 5);
     return {
       slug,
       name,
       fuels,
       updated_at: Math.floor(Date.now() / 1000),
+      next_adjust: ymd(mockAdjust),
     };
   };
   if (cmd === "get_price") {
@@ -203,7 +221,6 @@ const state = {
   tab: "home", // home | trend | compare
   loading: true,
   refreshing: false,
-  regionSheetOpen: false,
   searchQuery: "",
   theme: STORE.read("yj.theme", "dark"),
   compareGrade: "92#",
@@ -283,7 +300,8 @@ function recordHistory(priceData) {
   if (!priceData || !Array.isArray(priceData.fuels)) return;
   const slug = priceData.slug;
   if (!slug) return;
-  const day = new Date().toISOString().slice(0, 10);
+  // 统一使用本地自然日，避免 UTC+8 凌晨 00:00~08:00 写到前一天
+  const day = ymd(new Date());
   const bucket = state.history[slug] || [];
 
   for (const f of priceData.fuels) {
@@ -332,15 +350,14 @@ async function loadPrice(slug, { silent = false } = {}) {
     const data = await invoke("get_price", { slug });
     state.cache[slug] = data;
     recordHistory(data);
-    // 观察真实价格变化，必要时把调价锚点推进到今天。
-    // 返回 true 表示锚点被改写过，此时调价日期变了，要同步给小组件。
-    const anchorMoved = detectAdjustment(data);
+    // 同步页面解析出的权威调价日期与按城市隔离的价格指纹；
+    // 任一项更新了调价信息都要同步给桌面小组件。
+    const adjustChanged = detectAdjustment(data);
     STORE.write(STORE.cache, state.cache);
     state.loading = false;
     state.refreshing = false;
     render();
-    // 锚点被校正后，小组件上的倒计时需要跟着更新
-    if (anchorMoved) syncCityToWidget(state.current);
+    if (adjustChanged) syncCityToWidget(state.current);
     return data;
   } catch (e) {
     state.loading = false;
@@ -371,8 +388,7 @@ function silentRefresh(slug) {
 }
 
 /**
- * 预取所有收藏城市的数据，供「对比」页直接使用。
- * 对比页 = 收藏城市的横向比较，所以数据源就是 favs。
+ * 预取对比列表中的所有城市数据，供「对比」页直接使用。
  * 只请求本地缺失的城市，命中缓存时零网络开销。
  */
 // 记录正在请求中的城市，避免渲染每触发一次就重新拉一遍
@@ -403,167 +419,54 @@ async function loadCompare() {
   }
 }
 /* ===================================================================
- * 成品油调价周期
- *
- * 规则（发改委成品油价格形成机制）：
- *   - 每 10 个「工作日」为一个计价周期，届满调整一次
- *   - 周末与法定节假日不计入工作日
- *   - 调休补班日算工作日（这一条最容易漏，漏了会导致日期偏差）
- *
- * 节假日数据**不硬编码**，一律由后端从公开 API 拉取（见 Rust 侧
- * fetch_holidays）。原因：每年放假安排都不同，写死一年后必然失准，
- * 且失准时不会报错、只会静默偏几天，很难被发现。
- *
- * 局限：本模块只推算"理论上的调价日"。若某周期内涨跌幅不足
- * 50 元/吨，发改委会"搁浅"不调，实际调价日随之后移 —— 这一点
- * 无法预先算出，只能事后校正。
- *
- * 自动校正：调价日 24 时后价格若真的变了，说明该日确实调价了，
- * 就把这一天的价格指纹记为"调价证据"，并把它作为新的推算锚点。
- * 这样即便中间某次搁浅、整体后移，后续推算也会自动对齐，
- * 不再依赖人工维护的常量。
+ * 成品油调价周期状态与同步（核心纯算法见 ./adjust.js）
  * =================================================================== */
 
-/** 节假日表：{ off:Set<ymd>, makeup:Set<ymd> }，由后端填充 */
-let holidayTable = { off: new Set(), makeup: new Set(), year: null };
+/** 跨年合并的节假日表：{ off:Set<ymd>, makeup:Set<ymd>, years:Set<number> } */
+let holidayTable = restoreHolidayTable(STORE.read(STORE.holidays, null));
 
-/**
- * 已知的最近一次调价日（锚点）。
- *
- * 这是"冷启动"用的初始值：在 App 还没观察到任何一次真实调价之前，
- * 用它作为推算起点。一旦 detectAdjustment() 观察到真实调价，
- * 会自动把锚点推进到那一天并存盘，此后不再依赖这个常量。
- */
-const SEED_ANCHOR = "2025-11-24";
-
-/** 运行时锚点：优先用本地记录的、已确认的调价日 */
+/** 运行时锚点：优先用本地确认过的调价日，缺失时用内置最新实测锚点 */
 let adjustAnchor = STORE.read("yj.adjustAnchor", null) || SEED_ANCHOR;
 
-const CYCLE_WORKDAYS = 10;
-
-
-function ymd(d) {
-  const p = (n) => String(n).padStart(2, "0");
-  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
-}
-
-function parseYmd(s) {
-  const [y, m, d] = s.split("-").map(Number);
-  return new Date(y, m - 1, d);
-}
-
-/** 某天是否为工作日（周末补班也算，法定假日不算） */
-function isWorkday(d) {
-  const s = ymd(d);
-  if (holidayTable.makeup.has(s)) return true;
-  if (holidayTable.off.has(s)) return false;
-  const w = d.getDay();
-  return w !== 0 && w !== 6;
-}
+/** 后端从数据源页面直出的下一次权威调价日（YYYY-MM-DD） */
+let serverAdjustDate = STORE.read(STORE.serverAdjust, null);
 
 /**
- * 加载指定年份的节假日数据。
- *
- * 数据由后端（Rust）从公开接口拉取并缓存到磁盘，一年只需成功一次。
- * 加载失败时保持空表 —— 此时只有周末被排除、法定假日被当成工作日，
- * 算出的日期会偏早，因此 UI 会按"未经校準"降级显示，不冒充精确值。
+ * 加载指定年份的节假日数据并累加合并到 holidayTable（不覆盖其他年份）。
  */
 async function loadHolidays(year) {
-  if (holidayTable.year === year) return true;
+  if (holidayTable.years.has(year)) return true;
   try {
     const invoke = await getInvoke();
     const data = await invoke("get_holidays", { year });
-    if (!data || !Array.isArray(data.off)) return false;
-    holidayTable = {
-      off: new Set(data.off),
-      makeup: new Set(data.makeup || []),
-      year: data.year || year,
-    };
+    if (!mergeHolidayYear(holidayTable, data)) return false;
+    STORE.write(STORE.holidays, serializeHolidayTable(holidayTable));
     return true;
   } catch {
     return false;
   }
 }
 
-/** 当前年份和次年都需要：跨年周期会用到下一年的假期 */
+/** 加载从锚点所在年到次年的全部节假日，确保跨年/跨多周期推算准确 */
 async function ensureHolidayData(now) {
-  const y = (now || new Date()).getFullYear();
-  const okCur = await loadHolidays(y);
-  await loadHolidays(y + 1); // 次年失败不影响今年
-  return okCur;
-}
-
-/** 从 start 起往后数 n 个工作日，返回那一天的 Date */
-function addWorkdays(start, n) {
-  const d = new Date(start.getTime());
-  let count = 0;
-  let guard = 0;
-  while (count < n && guard < 400) {
-    d.setDate(d.getDate() + 1);
-    guard++;
-    if (isWorkday(d)) count++;
-  }
-  return d;
-}
-
-/**
- * 在锚点之后连续推进，找到"今天及以后"的第一个调价日。
- *
- * 从锚点逐周期推进（而不是从今天倒推），这样跨年、跨多个
- * 周期时结果依然连续一致，不会因为"最近的调价日是谁"而抖动。
- */
-function nextAdjustDate(now, anchor) {
   const base = now || new Date();
-  const today = new Date(base.getFullYear(), base.getMonth(), base.getDate());
-  let cursor = parseYmd(anchor || adjustAnchor || SEED_ANCHOR);
-  let guard = 0;
-  while (guard < 400) {
-    const next = addWorkdays(cursor, CYCLE_WORKDAYS);
-    if (next.getTime() >= today.getTime()) return next;
-    cursor = next;
-    guard++;
-  }
-  return addWorkdays(cursor, CYCLE_WORKDAYS);
+  const years = requiredHolidayYears(base, adjustAnchor);
+  await Promise.all(years.map((y) => loadHolidays(y)));
+  return holidayTable.years.has(base.getFullYear());
 }
 
-/**
- * 给 UI 用的调价信息。
- * reliable 表示当年节假日数据是否真的取到了 —— 取不到时降级展示，
- * 不把未经校準的日期当成精确值给用户。
- */
+/** 给 UI 与小组件共用的调价信息（页面权威日期优先，过期/缺失时回退 10 工作日推算） */
 function adjustInfo(now) {
-  const base = now || new Date();
-  const d = nextAdjustDate(base);
-  return {
-    date: d,
-    days: daysUntil(d, base),
-    reliable: holidayTable.year === base.getFullYear(),
-  };
+  return resolveAdjustInfo({
+    now: now || new Date(),
+    anchor: adjustAnchor,
+    table: holidayTable,
+    serverAdjust: serverAdjustDate,
+  });
 }
 
-/** 距下一次调价还有几天（0 表示就是今天） */
-function daysUntil(date, now) {
-  const a = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const b0 = now || new Date();
-  const b = new Date(b0.getFullYear(), b0.getMonth(), b0.getDate());
-  return Math.round((a.getTime() - b.getTime()) / 86400000);
-}
+/* ---------- 调价日期与按城市隔离的价格指纹校正 ---------- */
 
-/* ---------- 调价自动校正 ---------- */
-
-/**
- * 判断某次调价是否真的发生了，并把锚点推进过去。
- *
- * 原理：调价日 24 时后价格若变化，说明这天确实调价了。
- * 我们用"价格指纹"（各油品价格的拼接）来判定：
- *   - 上次记录的指纹 != 本次指纹  → 价格变了，是真实调价
- *   - 指纹相同                    → 本周期搁浅，锚点不动
- *
- * 这样即便中间搁浅导致整体后移，下一轮推算是从"最近一次真实调价日"
- * 出发的，误差不会累积。
- *
- * 注意只接受"今天及以前"的日期作为新锚点，避免把未来日期写进锚点。
- */
 function fingerprintOf(priceData) {
   if (!priceData || !Array.isArray(priceData.fuels)) return null;
   return priceData.fuels
@@ -573,71 +476,64 @@ function fingerprintOf(priceData) {
 }
 
 /**
- * 在成功拉到某城市最新价格后调用。
- *
- * @param priceData 后端返回的 {slug, fuels, updated_at}
+ * 在成功拉到某城市最新价格后调用：
+ * 1. 若页面直出了合法且未过期的 next_adjust，更新权威日期并同步校准本地锚点；
+ * 2. 按城市 slug 分别记录价格指纹（防止切换城市时把城市价差误判为调价），
+ *    跨越周期边界后平滑推进本地锚点。
  */
 function detectAdjustment(priceData) {
+  if (!priceData || !priceData.slug) return false;
+  const now = new Date();
+  const today = ymd(now);
+  let changed = false;
+
+  // 1) 优先吸纳数据源页面直出的下次调价日期
+  if (parseValidServerAdjust(priceData.next_adjust, now)) {
+    if (serverAdjustDate !== priceData.next_adjust) {
+      serverAdjustDate = priceData.next_adjust;
+      STORE.write(STORE.serverAdjust, serverAdjustDate);
+      changed = true;
+    }
+    // 页面给的权威调价日同时作为最新锚点（当它大于旧锚点时推进）
+    if (priceData.next_adjust > adjustAnchor) {
+      adjustAnchor = priceData.next_adjust;
+      STORE.write("yj.adjustAnchor", adjustAnchor);
+      changed = true;
+    }
+  }
+
+  // 2) 按城市隔离记录价格指纹，避免切城市触发误判
   const fp = fingerprintOf(priceData);
-  if (!fp) return false;
+  if (!fp) return changed;
 
-  const today = ymd(new Date());
-  const saved = STORE.read("yj.priceFingerprint", null);
+  const allFp = STORE.read(STORE.fingerprints, {});
+  const saved = allFp[priceData.slug];
 
-  // 首次运行：只记录基线，不做判定（否则会误判成一次调价）
   if (!saved || !saved.fp || !saved.d) {
-    STORE.write("yj.priceFingerprint", { fp, d: today });
-    return false;
+    allFp[priceData.slug] = { fp, d: today };
+    STORE.write(STORE.fingerprints, allFp);
+    return changed;
   }
 
-  if (saved.fp === fp) {
-    // 价格没变：更新观测日期，但不动锚点
-    STORE.write("yj.priceFingerprint", { fp, d: today });
-    return false;
+  if (saved.fp !== fp) {
+    const from = parseYmd(saved.d);
+    const toDate = parseYmd(today);
+    if (from && toDate && holidayTable.years.has(now.getFullYear())) {
+      const cyclePoint = lastCycleWithin(from, toDate, adjustAnchor, holidayTable);
+      if (cyclePoint) {
+        const nextAnchor = ymd(cyclePoint);
+        if (nextAnchor > adjustAnchor) {
+          adjustAnchor = nextAnchor;
+          STORE.write("yj.adjustAnchor", adjustAnchor);
+          changed = true;
+        }
+      }
+    }
   }
 
-  // 价格变了。判定是否为一次真实调价：
-  // 找一个落在「上次观测日(不含) ~ 今天(含)」区间内的调价周期点。
-  // 只要区间内跨过了周期边界，就认为这段时间里确实调过价 ——
-  // 这样无论锚点是否过期、中间搁浅几次，都能收敛到正确日期。
-  const from = parseYmd(saved.d);
-  const toDate = parseYmd(today);
-  const cyclePoint = firstCycleWithin(from, toDate);
-
-  if (!cyclePoint) {
-    // 区间内没有周期边界：价格波动属于周期内的正常调整，不算调价
-    STORE.write("yj.priceFingerprint", { fp, d: today });
-    return false;
-  }
-
-  // 确认调价：锚点推进到该周期点（而非今天，保留真实的周期位置）
-  const prevAnchor = adjustAnchor;
-  adjustAnchor = ymd(cyclePoint);
-  STORE.write("yj.adjustAnchor", adjustAnchor);
-  STORE.write("yj.priceFingerprint", { fp, d: today });
-  return adjustAnchor !== prevAnchor;
-}
-
-/**
- * 找出落在 (from, to] 区间内的第一个调价周期点。
- *
- * 从当前锚点逐周期推进；一旦越过 to 就停止。区间内若存在周期点，
- * 返回最早的那个（真正的调价日），否则返回 null。
- *
- * 用区间判定而不是"今天 vs 远期目标"，好处是锚点过期也能自动收敛：
- * 哪怕锚点是半年前的，只要这期间跨过了周期边界，就会把锚点拉回来。
- */
-function firstCycleWithin(from, to) {
-  let cursor = parseYmd(adjustAnchor || SEED_ANCHOR);
-  let guard = 0;
-  while (guard < 500) {
-    const next = addWorkdays(cursor, CYCLE_WORKDAYS);
-    if (next.getTime() > to.getTime()) return null; // 越过终点，区间内没有
-    if (next.getTime() > from.getTime()) return next; // 落在区间内
-    cursor = next;
-    guard++;
-  }
-  return null;
+  allFp[priceData.slug] = { fp, d: today };
+  STORE.write(STORE.fingerprints, allFp);
+  return changed;
 }
 
 /**
@@ -704,7 +600,7 @@ function deltaFor(slug, grade, currentVal) {
   const series = getSeries(slug, grade);
   if (series.length === 0) return null;
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = ymd(new Date());
   // 取严格早于今天的最后一条作为对比基准
   let prev = null;
   for (let i = series.length - 1; i >= 0; i--) {
@@ -754,7 +650,6 @@ const ICON = {
   empty: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 15s1-1.5 3-1.5 3 1.5 3 1.5"/><path d="M9 9.5h.01M15 9.5h.01"/></svg>`,
   sun: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6"/></svg>`,
   moon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.6A8.6 8.6 0 1 1 9.4 3.5a7 7 0 0 0 11.1 11.1Z"/></svg>`,
-  close: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>`,
 };
 
 /**
@@ -991,18 +886,17 @@ function renderHome(data, fuels, active, grade) {
 
 /**
  * 调价提示条：显示下一次预计调价日。
- * 文案：下次预计调价 12 月 8 日 24 时 · 还有 14 天
+ * 文案：下次预计调价 12 月 24 日 24 时 · 还有 14 天
  *   - 今天是调价日 → 下次预计调价 今日 24 时 · 今晚
  *   - 明天 → 下次预计调价 明日 24 时 · 还有 1 天
  *
- * reliable=false（当年节假日数据没取到）时整条不显示，
- * 不拿未经校準的日期冒充精确值。
+ * reliable=false（页面未给出有效日期且相关年份节假日数据缺失）时整条隐藏，
+ * 不拿未经校准的日期冒充精确值。
  */
 function renderAdjustBar() {
-  const base = new Date();
-  if (holidayTable.year !== base.getFullYear()) return "";
+  const info = adjustInfo(new Date());
+  if (!info.reliable || !info.date) return "";
 
-  const info = adjustInfo(base);
   const d = info.date;
   const dateText = d.getMonth() + 1 + " 月 " + d.getDate() + " 日";
 
@@ -1299,10 +1193,7 @@ function renderGradeTabs(fuels, active, kind) {
 
 /**
  * 城市对比：方形卡片、两列网格，与首页保持同一套卡片语言。
- * 城市来源是 state.compareList（不再有「收藏」概念）：
- *   - 首页选中的城市会自动进入列表并跟随切换；
- *   - 用户手动添加的城市不跟随；
- *   - 用户删掉跟随项后，首页切换不会再把它加回来。
+ * 城市列表完全由用户手动维护（添加/删除），与首页当前城市解耦。
  */
 function renderComparePage() {
   const slugs = state.compareList;
@@ -1357,12 +1248,6 @@ function renderComparePage() {
     if (f) prices.push(f.price);
   });
   const min = prices.length ? Math.min.apply(null, prices) : 0;
-  const max = prices.length ? Math.max.apply(null, prices) : 0;
-  const avg = prices.length
-    ? prices.reduce(function (a, b) {
-        return a + b;
-      }, 0) / prices.length
-    : 0;
 
   const cards = slugs
     .map(function (slug, i) {
@@ -1567,6 +1452,8 @@ function bindEvents() {
       haptic();
       state.calcOpen = true;
       render();
+      // 若上次留有输入值，重新打开后立即按当前城市与油品算出结果
+      updateCalcResult();
       // 不自动聚焦：等用户点输入框再弹键盘
     });
   }
@@ -1732,7 +1619,7 @@ function bindEvents() {
     }
   }
 
-  // 城市面板遮罩
+  // 城市面板遮罩与城市点选（统一委托在 #sheetMask 内，覆盖「常用城市」和 #regionList）
   var mask = document.getElementById("sheetMask");
   if (mask) {
     mask.addEventListener("click", function (e) {
@@ -1740,21 +1627,15 @@ function bindEvents() {
         state.regionSheetOpen = false;
         state.searchQuery = "";
         render();
+        return;
       }
-    });
-  }
 
-  // 城市面板：点选城市
-  var list = document.getElementById("regionList");
-  if (list) {
-    list.addEventListener("click", function (e) {
       var item = e.target.closest("[data-region]");
       if (!item) return;
       haptic();
       var slug = item.dataset.region;
       // 选中即记入"常用城市"，下次打开面板可在搜索框下方直接点
       pushRecentCity(slug);
-      state.regionSheetOpen = false;
       state.regionSheetOpen = false;
       state.searchQuery = "";
 
@@ -1949,11 +1830,16 @@ function syncCityToWidget(slug) {
       bridge.setCity(slug, REGION_NAME[slug] || slug);
     }
 
-    // 调价倒计时：小组件自己算不了（拿不到节假日表），
-    // 由前端算好后直接推过去，文案尽量短。
+    var info = adjustInfo(new Date());
+    // 推送目标调价日期（YYYY-MM-DD）：小组件跨天可自行重算剩余天数，不会停在旧天数
+    if (typeof bridge.setAdjustDate === "function") {
+      bridge.setAdjustDate(info.reliable ? info.ymd : "");
+    }
+
+    // 同时推送格式化文案作为兜底（注意只传 1 个参数，与 Kotlin @JavascriptInterface 签名一致）
     if (typeof bridge.setAdjust === "function") {
-      var adj = widgetAdjustText();
-      bridge.setAdjust(adj, adj ? adj : "");
+      var adj = widgetAdjustText(info);
+      bridge.setAdjust(adj);
     }
   } catch (e) {
     /* 忽略：不影响主流程 */
@@ -1963,31 +1849,22 @@ function syncCityToWidget(slug) {
 /**
  * 小组件上显示的文案（精简版）。
  *
- * 优先显示调价倒计时（需要当年的节假日数据才算得准）：
- *   调价 12/8 · 14天 / 调价 明日24时 / 调价 今日24时
+ * 优先显示调价倒计时：
+ *   调价 12/24 · 14天 / 调价 明日24时 / 调价 今日24时
  *
- * 节假日数据没取到时，不硬凑一个可能错误的日期，而是回退显示
- * 最近一次数据更新时间 —— 这比让右侧空白更有信息量。
+ * 数据不可靠时回退显示最近一次更新时间。
  */
-function widgetAdjustText() {
-  const base = new Date();
-  if (holidayTable.year !== base.getFullYear()) {
-    const data = state.cache[state.current];
-    const ts = data && data.updated_at;
-    if (!ts) return "";
-    const d = new Date(ts * 1000);
-    const hh = String(d.getHours()).padStart(2, "0");
-    const mm = String(d.getMinutes()).padStart(2, "0");
-    return "更新 " + hh + ":" + mm;
-  }
-  const info = adjustInfo(base);
-  if (!info.date) return "";
-  const d = info.date;
-  const md = d.getMonth() + 1 + "/" + d.getDate();
-  if (info.days > 1) return "调价 " + md + " · " + info.days + "天";
-  if (info.days === 1) return "调价 明日24时";
-  return "调价 今日24时";
+function widgetAdjustText(info) {
+  const curInfo = info || adjustInfo(new Date());
+  const data = state.cache[state.current];
+  return formatWidgetAdjustText(curInfo, data && data.updated_at);
 }
+
+// Android 侧桥接在 WebView 就绪后注入完毕时回调，彻底消除冷启动注入竞态
+window.__onYoujiaNativeReady = function () {
+  applyTheme();
+  syncCityToWidget(state.current);
+};
 
 /* ===================================================================
  * 启动
@@ -2026,9 +1903,8 @@ let lastLoadAt = Date.now();
 
 /** 当前该用哪种刷新间隔 */
 function currentRefreshInterval() {
-  const based = new Date();
-  if (holidayTable.year !== based.getFullYear()) return REFRESH_NORMAL_MS;
-  const info = adjustInfo(based);
+  const info = adjustInfo(new Date());
+  if (!info.reliable) return REFRESH_NORMAL_MS;
   // 调价日当天或前一天 → 加密刷新
   return info.days <= 1 ? REFRESH_NEAR_MS : REFRESH_NORMAL_MS;
 }
@@ -2048,9 +1924,10 @@ function setupSmartRefresh() {
   lastLoadAt = Date.now();
   scheduleNextRefresh();
 
-  // 回到前台：数据太旧就补一次（App 常驻后台时定时器可能被系统节流）
+  // 回到前台：同步一次小组件倒计时（跨天唤醒时立即更新天数），数据太旧就补拉
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState !== "visible") return;
+    syncCityToWidget(state.current);
     if (Date.now() - lastLoadAt < REFRESH_STALE_MS) return;
     loadPrice(state.current, { silent: true });
     lastLoadAt = Date.now();
@@ -2062,22 +1939,20 @@ async function boot() {
   applyTheme();
   // 初始化对比列表（首次使用时把首页当前城市放进去）
   initCompareList();
-  // 启动即把城市同步给桌面小组件，保证首次安装也有正确城市
+  // 启动即把城市与已缓存的调价日期同步给桌面小组件，保证首次安装也有正确数据
   syncCityToWidget(state.current);
   try {
     render();
     // 节假日表与油价并行拉取：它决定调价提示条和刷新频率，
-    // 失败也不阻塞主流程（renderAdjustBar 会自动隐藏）。
+    // 失败也不阻塞主流程（页面直出的 next_adjust 仍可独立生效）。
     const holidaysReady = ensureHolidayData().catch(() => false);
     // 首屏先渲染缓存，用户立刻看到数据（0 网络等待）
     await loadPrice(state.current, { silent: !!state.cache[state.current] });
-    // 节假日到位后重绘一次，把调价提示条显示出来，
-    // 同时把算好的调价文案推给桌面小组件 —— boot 开头那次推送
-    // 发生在节假日加载之前，adjust 必然是空的，这里必须补一次。
+    // 节假日到位后重绘一次，并把最新调价日期/文案推给桌面小组件
     if (await holidaysReady) {
       render();
-      syncCityToWidget(state.current);
     }
+    syncCityToWidget(state.current);
     // 顺带预取对比列表的数据，切换 tab 时无需再等
     loadCompare();
 

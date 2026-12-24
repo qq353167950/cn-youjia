@@ -31,6 +31,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     applySystemBarStyle(true)
+    window.decorView.post { tryInjectBridge() }
   }
 
   override fun onResume() {
@@ -43,7 +44,7 @@ class MainActivity : TauriActivity() {
     if (hasFocus) tryInjectBridge()
   }
 
-  /** 找到 WebView 并注入桥接；成功后置位，不再重复注入 */
+  /** 找到 WebView 并注入桥接；成功后通知前端立即补推一次状态，避免冷启动竞态 */
   private fun tryInjectBridge() {
     if (bridgeInjected) return
     try {
@@ -52,6 +53,15 @@ class MainActivity : TauriActivity() {
       wv.addJavascriptInterface(WidgetBridge(this), "YoujiaNative")
       bridgeInjected = true
       Log.i("YoujiaBridge", "YoujiaNative injected")
+      wv.post {
+        try {
+          wv.evaluateJavascript(
+            "window.__onYoujiaNativeReady && window.__onYoujiaNativeReady()",
+            null
+          )
+        } catch (_: Throwable) {
+        }
+      }
     } catch (t: Throwable) {
       Log.w("YoujiaBridge", "inject failed: ${t.message}")
     }
@@ -133,9 +143,33 @@ class MainActivity : TauriActivity() {
     }
 
     /**
-     * 前端把调价倒计时文案算好后推过来（小组件进程拿不到节假日表，算不了）。
-     * 文案例：「调价 12/8 · 14天」「调价 今日24时」。
-     * 传空字符串表示不显示。
+     * 前端推送下次调价目标日期（YYYY-MM-DD）。
+     * 小组件保存日期后在每次渲染时按本地当天实时计算剩余天数，跨天自动减 1。
+     */
+    @JavascriptInterface
+    fun setAdjustDate(ymd: String?) {
+      val raw = (ymd ?: "").trim()
+      val v = if (Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(raw)) raw else ""
+      val sp = ctx.getSharedPreferences("yj_widget", MODE_PRIVATE)
+      val old = sp.getString("adjustDate", null) ?: ""
+      if (v.isEmpty()) {
+        // 仅在原值本来就为空时无需覆盖小组件自己从页面解析出的有效日期
+        return
+      }
+      sp.edit().putString("adjustDate", v).apply()
+      if (old != v) {
+        try {
+          OilWidgetProvider.requestRenderOnly(ctx.applicationContext)
+        } catch (t: Throwable) {
+          Log.w("YoujiaBridge", "render failed: ${t.message}")
+        }
+      }
+    }
+
+    /**
+     * 前端把调价倒计时文案算好后推过来（作为未解析到 adjustDate 时的兜底文案）。
+     * 文案例：「调价 1/8 · 14天」「调价 今日24时」。
+     * 传空字符串表示不覆盖。
      */
     @JavascriptInterface
     fun setAdjust(text: String?) {

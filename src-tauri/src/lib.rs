@@ -23,9 +23,14 @@ pub struct ProvincePrice {
     pub name: String,
     pub fuels: Vec<Fuel>,
     pub updated_at: u64,
+    /// 数据源页面解析出的下一次调价日期（YYYY-MM-DD），未解析到或已过期时为 None
+    #[serde(default)]
+    pub next_adjust: Option<String>,
 }
 
 pub struct AppCache {
+    /// 复用同一个 HTTP 客户端以保持连接池与统一超时策略
+    client: reqwest::Client,
     inner: Mutex<HashMap<String, (u64, ProvincePrice)>>,
     /// 全国柴油表缓存：(时间戳, 省名 -> 标号 -> 价格)
     diesel: Mutex<Option<(u64, HashMap<String, HashMap<String, f64>>)>>,
@@ -46,18 +51,15 @@ pub struct HolidayYear {
 impl AppCache {
     pub fn new() -> Self {
         Self {
+            client: build_client(),
             inner: Mutex::new(HashMap::new()),
             diesel: Mutex::new(None),
             holidays: Mutex::new(HashMap::new()),
         }
     }
 
-
     /// 取柴油表，命中缓存时直接返回，否则拉取并写入
-    async fn diesel_table(
-        &self,
-        client: &reqwest::Client,
-    ) -> HashMap<String, HashMap<String, f64>> {
+    async fn diesel_table(&self) -> HashMap<String, HashMap<String, f64>> {
         let now = now_secs();
         if let Ok(guard) = self.diesel.lock() {
             if let Some((ts, ref map)) = *guard {
@@ -66,7 +68,7 @@ impl AppCache {
                 }
             }
         }
-        let fresh = fetch_diesel_table(client).await;
+        let fresh = fetch_diesel_table(&self.client).await;
         if !fresh.is_empty() {
             if let Ok(mut guard) = self.diesel.lock() {
                 *guard = Some((now, fresh.clone()));
@@ -102,6 +104,134 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// 校验地区 slug 是否在白名单内，防止拼接任意路径请求外部站点。
+fn find_region_name(slug: &str) -> Option<&'static str> {
+    REGIONS
+        .iter()
+        .find(|(s, _)| *s == slug)
+        .map(|(_, n)| *n)
+}
+
+/// 按公历将自 1970-01-01 起的整天数转为 (年, 月, 日)（Howard Hinnant 算法）。
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m as u32, d as u32)
+}
+
+/// 按公历将 (年, 月, 日) 转为自 1970-01-01 起的整天数。
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn is_valid_ymd(y: i32, m: u32, d: u32) -> bool {
+    if !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    };
+    d <= max_d
+}
+
+/// 获取北京时间（UTC+8）当天的 (年, 月, 日)。
+fn beijing_today_ymd() -> (i32, u32, u32) {
+    let secs = now_secs() as i64 + 8 * 3600;
+    civil_from_days(secs.div_euclid(86_400))
+}
+
+/// 从省份页 HTML 中解析下次调价日期（如「下次油价12月24日24时调整」或带年份的文案）。
+///
+/// 跨年推断规则：对「M月D日」在 [今年-1, 今年, 今年+1] 中选距 today 最近的合法日期；
+/// 仅当该日期落在 [today, today + 45 天] 区间内时才视为有效，防止页面过期文案误导。
+fn parse_next_adjust_date(html: &str, today: (i32, u32, u32)) -> Option<String> {
+    let start = html.find("下次油价")?;
+    let tail = &html[start + "下次油价".len()..];
+    let snippet: String = tail.chars().take(40).collect();
+
+    // 扫描连续数字段，区分「Y年M月D日」和「M月D日」
+    let mut year_opt: Option<i32> = None;
+    let mut month_opt: Option<u32> = None;
+    let mut day_opt: Option<u32> = None;
+    let mut num = String::new();
+
+    for c in snippet.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+        } else {
+            if !num.is_empty() {
+                match c {
+                    '年' if year_opt.is_none() => {
+                        year_opt = num.parse::<i32>().ok();
+                    }
+                    '月' if month_opt.is_none() => {
+                        month_opt = num.parse::<u32>().ok();
+                    }
+                    '日' | '号' if month_opt.is_some() && day_opt.is_none() => {
+                        day_opt = num.parse::<u32>().ok();
+                        break;
+                    }
+                    _ => {}
+                }
+                num.clear();
+            }
+            if c == '<' || c == '\n' {
+                break;
+            }
+        }
+    }
+
+    let (m, d) = (month_opt?, day_opt?);
+    let today_days = days_from_civil(today.0, today.1, today.2);
+
+    let resolved_year = match year_opt {
+        Some(y) if is_valid_ymd(y, m, d) => y,
+        Some(_) => return None,
+        None => {
+            // 无年份时，按与 today 绝对天数差最小确定年份（自动兼容 12 月跨 1 月与 1 月过期残留）
+            let mut best: Option<(i32, i64)> = None;
+            for cand_y in [today.0 - 1, today.0, today.0 + 1] {
+                if !is_valid_ymd(cand_y, m, d) {
+                    continue;
+                }
+                let diff = (days_from_civil(cand_y, m, d) - today_days).abs();
+                if best.map(|(_, bd)| diff < bd).unwrap_or(true) {
+                    best = Some((cand_y, diff));
+                }
+            }
+            best?.0
+        }
+    };
+
+    let delta = days_from_civil(resolved_year, m, d) - today_days;
+    // 成品油调价周期 10 个工作日，即便遇到春节长假也不会超过 45 天；
+    // delta < 0 说明页面尚未刷新仍显示上一轮日期，丢弃并交给算法推算。
+    if !(0..=45).contains(&delta) {
+        return None;
+    }
+
+    Some(format!("{:04}-{:02}-{:02}", resolved_year, m, d))
 }
 
 /// 31 个省级行政区 + 深圳（独立挂牌），与数据源页面 slug 一一对应。
@@ -459,6 +589,7 @@ async fn fetch_one(
         .map_err(|e| format!("{}读取响应失败: {}", name, e))?;
     let html = decode_body(&bytes);
     let mut fuels = parse_youjia_block(&html);
+    let next_adjust = parse_next_adjust_date(&html, beijing_today_ymd());
 
     if fuels.is_empty() {
         return Err(format!("{}页面结构变化，未解析到油价", name));
@@ -477,11 +608,21 @@ async fn fetch_one(
                 });
             }
         }
-        // 按标号数值排序：-10 在 -20 前
+        // 按绝对值升序排列：-10# 在 -20# 前、-20# 在 -35# 前
         extras.sort_by(|a, b| {
-            let na = a.grade.trim_start_matches('-').trim_end_matches('#').parse::<i32>().unwrap_or(0);
-            let nb = b.grade.trim_start_matches('-').trim_end_matches('#').parse::<i32>().unwrap_or(0);
-            nb.cmp(&na)
+            let na = a
+                .grade
+                .trim_start_matches('-')
+                .trim_end_matches('#')
+                .parse::<i32>()
+                .unwrap_or(0);
+            let nb = b
+                .grade
+                .trim_start_matches('-')
+                .trim_end_matches('#')
+                .parse::<i32>()
+                .unwrap_or(0);
+            na.cmp(&nb)
         });
         fuels.extend(extras);
     }
@@ -491,26 +632,23 @@ async fn fetch_one(
         name: name.to_string(),
         fuels,
         updated_at: now_secs(),
+        next_adjust,
     })
 }
+
 /// 单省查询：先查内存缓存，命中直接返回（0 网络开销、不卡）。
 #[tauri::command]
 async fn get_price(
     slug: String,
     state: tauri::State<'_, AppCache>,
 ) -> Result<ProvincePrice, String> {
+    let name = find_region_name(&slug).ok_or_else(|| format!("不支持的地区: {}", slug))?;
     if let Some(hit) = state.get(&slug) {
         return Ok(hit);
     }
-    let name = REGIONS
-        .iter()
-        .find(|(s, _)| *s == slug)
-        .map(|(_, n)| *n)
-        .unwrap_or("未知");
 
-    let client = build_client();
-    let diesel = state.diesel_table(&client).await;
-    let data = fetch_one(&client, &slug, name, &diesel).await?;
+    let diesel = state.diesel_table().await;
+    let data = fetch_one(&state.client, &slug, name, &diesel).await?;
     state.put(&slug, &data);
     Ok(data)
 }
@@ -525,47 +663,43 @@ async fn get_prices(
         return Ok(Vec::new());
     }
 
-    // 命中缓存的先捞出来，剩下的再走网络
+    // 命中缓存的先捞出来，剩下的再走网络；不在白名单内的 slug 直接跳过
     let mut cached: HashMap<String, ProvincePrice> = HashMap::new();
-    let mut todo: Vec<String> = Vec::new();
+    let mut todo: Vec<(String, &'static str)> = Vec::new();
     for s in &slugs {
+        let Some(name) = find_region_name(s) else {
+            continue;
+        };
         match state.get(s) {
             Some(v) => {
                 cached.insert(s.clone(), v);
             }
-            None => todo.push(s.clone()),
+            None => todo.push((s.clone(), name)),
         }
     }
 
-    let client = build_client();
-    // 全国柴油表所有城市共用，只拉一次
-    let diesel = state.diesel_table(&client).await;
-    // 并发发出所有请求，总耗时 = 最慢的那个，而不是累加。
-    // diesel 是全局表，用 Arc 共享，避免每个任务都深拷贝整张表。
-    let diesel = std::sync::Arc::new(diesel);
-    let futs = todo.into_iter().map(|slug| {
-        let client = client.clone();
-        let diesel = diesel.clone();
-        async move {
-            let name = REGIONS
-                .iter()
-                .find(|(s, _)| *s == slug)
-                .map(|(_, n)| *n)
-                .unwrap_or("未知");
-            fetch_one(&client, &slug, name, &diesel)
-                .await
-                .map(|v| (slug, v))
-        }
-    });
-    let results = futures::future::join_all(futs).await;
+    if !todo.is_empty() {
+        // 全国柴油表所有城市共用，只拉一次
+        let diesel = std::sync::Arc::new(state.diesel_table().await);
+        // 并发发出所有请求，总耗时 = 最慢的那个，而不是累加。
+        let futs = todo.into_iter().map(|(slug, name)| {
+            let client = state.client.clone();
+            let diesel = diesel.clone();
+            async move {
+                fetch_one(&client, &slug, name, &diesel)
+                    .await
+                    .map(|v| (slug, v))
+            }
+        });
+        let results = futures::future::join_all(futs).await;
 
-    for r in results {
-        if let Ok((slug, val)) = r {
-            state.put(&slug, &val);
-            cached.insert(slug, val);
+        for r in results {
+            if let Ok((slug, val)) = r {
+                state.put(&slug, &val);
+                cached.insert(slug, val);
+            }
         }
     }
-
 
     // 保持调用方给定顺序，缺失项自动略过
     Ok(slugs
@@ -581,11 +715,9 @@ async fn get_prices(
 ///                        "01-04":{"holiday":false,"date":"2026-01-04",...}}}
 /// holiday=true 是放假，false 是调休补班。
 async fn fetch_holidays(client: &reqwest::Client, year: i32) -> Option<HolidayYear> {
-    // 用 http 而非 https：本项目 reqwest 启用 rustls-tls-native-roots，
-    // 该特性在 Android 上读取系统证书的方式与桌面不同，实测会导致请求失败；
-    // 加上 Cargo.toml 里 panic=abort，TLS 层一旦 panic 就是直接闪退。
-    // 油价数据源本身就是 http，这里保持一致，不引入额外 TLS 依赖风险。
-    let url = format!("http://timor.tech/api/holiday/year/{}", year);
+    // 直接走 https：timor.tech 的 http 会 301 重定向到 https；
+    // Cargo.toml 已改用 rustls-tls-webpki-roots 内置根证书，Android 与桌面均可稳定通信。
+    let url = format!("https://timor.tech/api/holiday/year/{}", year);
     let resp = client
         .get(&url)
         .header(reqwest::header::USER_AGENT, UA)
@@ -654,8 +786,7 @@ async fn get_holidays(
         }
     }
 
-    let client = reqwest::Client::new();
-    let fresh = fetch_holidays(&client, year)
+    let fresh = fetch_holidays(&state.client, year)
         .await
         .ok_or_else(|| format!("{}年节假日数据获取失败", year))?;
 
@@ -685,4 +816,104 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_youjia_block() {
+        let html = r#"
+            <div id="youjia">
+              <dl><dt>北京92#汽油</dt><dd>8.02</dd></dl>
+              <dl><dt>北京95#汽油</dt><dd>8.54</dd></dl>
+              <dl><dt>北京98#汽油</dt><dd>10.04</dd></dl>
+              <dl><dt>北京0#柴油</dt><dd>7.74</dd></dl>
+              <dl><dt>北京89#汽油</dt><dd>0</dd></dl>
+            </div>
+            <div>其他区块</div>
+        "#;
+        let fuels = parse_youjia_block(html);
+        assert_eq!(fuels.len(), 4);
+        assert_eq!(fuels[0].grade, "92#");
+        assert!((fuels[0].price - 8.02).abs() < 1e-6);
+        assert_eq!(fuels[3].grade, "0#");
+        assert!((fuels[3].price - 7.74).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_parse_diesel_table() {
+        let html = r#"
+            <title>0号柴油价格表</title>
+            <table>
+              <tr><td><strong>地区</strong></td><td><strong>0号柴油</strong></td><td><strong>-10柴油</strong></td><td><strong>-20柴油</strong></td><td><strong>-35柴油</strong></td></tr>
+              <tr><td>北京</td><td>7.74</td><td>8.20</td><td>8.59</td><td>8.90</td></tr>
+              <tr><td>广东</td><td>7.69</td><td>-</td><td>-</td><td>-</td></tr>
+            </table>
+        "#;
+        let table = parse_diesel_table(html);
+        let bj = table.get("北京").expect("应包含北京");
+        assert_eq!(bj.get("-10#"), Some(&8.20));
+        assert_eq!(bj.get("-35#"), Some(&8.90));
+        let gd = table.get("广东").expect("应包含广东");
+        assert_eq!(gd.get("0#"), Some(&7.69));
+        assert!(!gd.contains_key("-10#"));
+    }
+
+    #[test]
+    fn test_parse_next_adjust_date_same_day_and_cross_year() {
+        let html = "<div>下次油价12月24日24时调整<br/></div>";
+        assert_eq!(
+            parse_next_adjust_date(html, (2026, 12, 24)),
+            Some("2026-12-24".to_string())
+        );
+        assert_eq!(
+            parse_next_adjust_date(html, (2026, 12, 15)),
+            Some("2026-12-24".to_string())
+        );
+        // 过期文案（昨天）应返回 None，交给前端算法推算
+        assert_eq!(parse_next_adjust_date(html, (2026, 12, 25)), None);
+
+        // 12 月底看到 1 月初，应正确推断为下一年
+        let cross = "<div>下次油价1月8日24时调整</div>";
+        assert_eq!(
+            parse_next_adjust_date(cross, (2026, 12, 25)),
+            Some("2027-01-08".to_string())
+        );
+
+        // 1 月初页面残留去年 12 月日期，应判定为已过期并返回 None
+        assert_eq!(parse_next_adjust_date(html, (2027, 1, 2)), None);
+
+        // 带年份的文案
+        let with_year = "<div>下次油价2027年1月8日24时调整</div>";
+        assert_eq!(
+            parse_next_adjust_date(with_year, (2026, 12, 25)),
+            Some("2027-01-08".to_string())
+        );
+
+        // 非法日期
+        let invalid = "<div>下次油价2月30日24时调整</div>";
+        assert_eq!(parse_next_adjust_date(invalid, (2026, 2, 15)), None);
+    }
+
+    #[test]
+    fn test_civil_days_roundtrip() {
+        for &(y, m, d) in &[
+            (1970, 1, 1),
+            (2024, 2, 29),
+            (2026, 12, 24),
+            (2027, 1, 8),
+        ] {
+            let days = days_from_civil(y, m, d);
+            assert_eq!(civil_from_days(days), (y, m, d));
+        }
+    }
+
+    #[test]
+    fn test_find_region_name_whitelist() {
+        assert_eq!(find_region_name("beijing"), Some("北京"));
+        assert_eq!(find_region_name("shenzhen"), Some("深圳"));
+        assert_eq!(find_region_name("../etc/passwd"), None);
+    }
 }

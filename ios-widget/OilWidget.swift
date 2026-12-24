@@ -51,6 +51,7 @@ enum SharedStore {
     private static let slugKey = "widget.citySlug"
     private static let cacheKey = "widget.fuels"
     private static let dateKey = "widget.updatedAt"
+    private static let adjustDateKey = "widget.adjustDate"
 
     static var defaults: UserDefaults? {
         UserDefaults(suiteName: appGroup)
@@ -64,9 +65,40 @@ enum SharedStore {
         defaults?.string(forKey: slugKey) ?? "beijing"
     }
 
-    /// 调价倒计时文案，由主 App 写入；没有则为空串
+    /// 调价目标日期（YYYY-MM-DD），优先用于实时计算剩余天数
+    static var adjustDate: String {
+        defaults?.string(forKey: adjustDateKey) ?? ""
+    }
+
+    static func saveAdjustDate(_ ymd: String) {
+        defaults?.set(ymd, forKey: adjustDateKey)
+    }
+
+    /// 调价倒计时兜底文案，由主 App 写入；没有则为空串
     static var adjustText: String {
         defaults?.string(forKey: "widget.adjust") ?? ""
+    }
+
+    /// 动态生成调价倒计时：优先基于 adjustDate 按当天实时计算，跨天自动更新
+    static func displayAdjustText(now: Date = Date()) -> String {
+        let ymd = adjustDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = ymd.split(separator: "-").compactMap { Int($0) }
+        if parts.count == 3 {
+            let cal = Calendar.current
+            let today = cal.startOfDay(for: now)
+            var comp = DateComponents()
+            comp.year = parts[0]
+            comp.month = parts[1]
+            comp.day = parts[2]
+            if let target = cal.date(from: comp),
+               let days = cal.dateComponents([.day], from: today, to: target).day,
+               days >= 0, days <= 45 {
+                if days > 1 { return "调价 \(parts[1])/\(parts[2]) · \(days)天" }
+                if days == 1 { return "调价 明日24时" }
+                return "调价 今日24时"
+            }
+        }
+        return ymd.isEmpty ? adjustText : ""
     }
 
     /// 读上次缓存的价格（断网兜底）
@@ -90,9 +122,14 @@ enum OilAPI {
     /// 只关心这四种
     static let wanted = ["92#", "95#", "98#", "0#"]
 
-    static func fetch(slug: String) async -> [FuelPrice] {
+    struct FetchPayload {
+        let fuels: [FuelPrice]
+        let nextAdjustDate: String?
+    }
+
+    static func fetch(slug: String) async -> FetchPayload {
         guard let url = URL(string: "http://www.qiyoujiage.com/\(slug).shtml") else {
-            return []
+            return FetchPayload(fuels: [], nextAdjustDate: nil)
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
@@ -103,12 +140,77 @@ enum OilAPI {
         req.setValue("http://www.qiyoujiage.com/", forHTTPHeaderField: "Referer")
 
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
-            guard let html = String(data: data, encoding: .utf8) else { return [] }
-            return parse(html)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return FetchPayload(fuels: [], nextAdjustDate: nil)
+            }
+            guard let html = String(data: data, encoding: .utf8) else {
+                return FetchPayload(fuels: [], nextAdjustDate: nil)
+            }
+            return FetchPayload(
+                fuels: parse(html),
+                nextAdjustDate: parseNextAdjustDate(html)
+            )
         } catch {
-            return []
+            return FetchPayload(fuels: [], nextAdjustDate: nil)
         }
+    }
+
+    /// 解析页面中的「下次油价12月24日24时调整」或带年份格式，返回 YYYY-MM-DD
+    static func parseNextAdjustDate(_ html: String, now: Date = Date()) -> String? {
+        let pattern = "下次油价\\s*(?:(\\d{4})年)?\\s*(\\d{1,2})月(\\d{1,2})[日号]"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = html as NSString
+        guard let m = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length))
+        else { return nil }
+
+        let yearRange = m.range(at: 1)
+        let explicitYear = yearRange.location != NSNotFound ? Int(ns.substring(with: yearRange)) : nil
+        guard let month = Int(ns.substring(with: m.range(at: 2))),
+              let day = Int(ns.substring(with: m.range(at: 3))),
+              (1...12).contains(month), (1...31).contains(day)
+        else { return nil }
+
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: now)
+        let curYear = cal.component(.year, from: today)
+
+        func makeDate(_ y: Int) -> Date? {
+            var c = DateComponents()
+            c.year = y; c.month = month; c.day = day
+            guard let d = cal.date(from: c),
+                  cal.component(.year, from: d) == y,
+                  cal.component(.month, from: d) == month,
+                  cal.component(.day, from: d) == day
+            else { return nil }
+            return d
+        }
+
+        let targetYear: Int
+        if let y = explicitYear {
+            guard makeDate(y) != nil else { return nil }
+            targetYear = y
+        } else {
+            var best: (Int, Int)?
+            for cand in [curYear - 1, curYear, curYear + 1] {
+                guard let d = makeDate(cand),
+                      let diff = cal.dateComponents([.day], from: today, to: d).day
+                else { continue }
+                let absDiff = abs(diff)
+                if best == nil || absDiff < best!.1 {
+                    best = (cand, absDiff)
+                }
+            }
+            guard let resolved = best?.0 else { return nil }
+            targetYear = resolved
+        }
+
+        guard let target = makeDate(targetYear),
+              let delta = cal.dateComponents([.day], from: today, to: target).day,
+              (0...45).contains(delta)
+        else { return nil }
+
+        return String(format: "%04d-%02d-%02d", targetYear, month, day)
     }
 
     /// 解析 <dt>北京92#汽油</dt><dd>8.61</dd>
@@ -171,7 +273,7 @@ struct OilProvider: TimelineProvider {
                 FuelPrice(grade: "0#", price: 8.36),
             ],
             isStale: false,
-            adjustText: SharedStore.adjustText
+            adjustText: SharedStore.displayAdjustText()
         )
     }
 
@@ -184,7 +286,7 @@ struct OilProvider: TimelineProvider {
                 cityName: SharedStore.cityName,
                 fuels: cached.isEmpty ? placeholder(in: context).fuels : cached,
                 isStale: cached.isEmpty,
-                adjustText: SharedStore.adjustText
+                adjustText: SharedStore.displayAdjustText()
             )
         )
     }
@@ -192,8 +294,13 @@ struct OilProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<OilEntry>) -> Void) {
         Task {
             let slug = SharedStore.citySlug
-            var fuels = await OilAPI.fetch(slug: slug)
+            let payload = await OilAPI.fetch(slug: slug)
+            var fuels = payload.fuels
             var stale = false
+
+            if let ymd = payload.nextAdjustDate {
+                SharedStore.saveAdjustDate(ymd)
+            }
 
             if fuels.isEmpty {
                 // 网络失败 → 用缓存
@@ -203,12 +310,13 @@ struct OilProvider: TimelineProvider {
                 SharedStore.save(fuels)
             }
 
+            let now = Date()
             let entry = OilEntry(
-                date: Date(),
+                date: now,
                 cityName: SharedStore.cityName,
                 fuels: fuels,
                 isStale: stale,
-                adjustText: SharedStore.adjustText
+                adjustText: SharedStore.displayAdjustText(now: now)
             )
 
             // 每 30 分钟刷新一次（系统会酌情合并，不会精确到点）

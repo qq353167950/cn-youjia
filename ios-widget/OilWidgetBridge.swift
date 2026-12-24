@@ -48,8 +48,23 @@ enum OilWidgetBridge {
         }
     }
 
-    /// 保存调价倒计时文案并刷新小组件。
-    /// - Parameter text: 形如「调价 12/8 · 14天」，空串表示不显示
+    /// 保存下次调价目标日期（YYYY-MM-DD）并刷新小组件，小组件渲染时会按当天自动算倒计时。
+    static func saveAdjustDate(_ ymd: String) {
+        guard let d = defaults else { return }
+        let v = ymd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty else { return }
+        let old = d.string(forKey: "widget.adjustDate") ?? ""
+        d.set(v, forKey: "widget.adjustDate")
+
+        if old != v {
+            if #available(iOS 14.0, *) {
+                WidgetCenter.shared.reloadTimelines(ofKind: "OilWidget")
+            }
+        }
+    }
+
+    /// 保存调价倒计时文案并刷新小组件（兜底）。
+    /// - Parameter text: 形如「调价 1/8 · 14天」，空串表示不显示
     static func saveAdjust(_ text: String) {
         guard let d = defaults else { return }
         let v = text.trimmingCharacters(in: .whitespacesAndNewlines)

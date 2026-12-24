@@ -1,6 +1,6 @@
 [package]
 name = "youjia-app"
-version = "1.0.0"
+version = "2.0.0"
 description = "实时油价"
 authors = ["youjia"]
 edition = "2021"
@@ -18,7 +18,7 @@ tauri = { version = "2", features = [] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 encoding_rs = "0.8"
 tokio = { version = "1", features = ["time"] }
 
